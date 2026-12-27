@@ -40,9 +40,10 @@ deploy() {
         echo "no dist/Sendspin: run make device-build first" >&2
         exit 1
     fi
-    # COPYFILE_DISABLE: no AppleDouble ._ files from macOS tar.
+    # COPYFILE_DISABLE: no AppleDouble ._ files from macOS tar. ustar: it can't store a file as sparse
+    # (as macOS tar may), which the device's tar would unpack as something else.
     # shellcheck disable=SC2029  # $stage and $app expand here on purpose; \$ marks the device side
-    installed=$(COPYFILE_DISABLE=1 tar -C dist -cf - Sendspin | ssh "$device" "set -e
+    installed=$(COPYFILE_DISABLE=1 tar --format ustar -C dist -cf - Sendspin | ssh "$device" "set -e
         rm -rf $stage && mkdir $stage && tar -xf - -C $stage
         if pid=\$(pidof muos-sendspin); then
             kill -TERM \$pid

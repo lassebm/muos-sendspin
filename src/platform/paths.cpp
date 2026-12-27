@@ -1,6 +1,6 @@
 #include "platform/paths.h"
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <memory>
 
@@ -15,8 +15,8 @@ struct SdlFree {
 }  // namespace
 
 std::filesystem::path base() {
-    const std::unique_ptr<char, SdlFree> p(SDL_GetBasePath());
-    return p ? std::filesystem::path(p.get()) : std::filesystem::path();
+    const char* const p = SDL_GetBasePath();  // SDL's own copy
+    return p ? std::filesystem::path(p) : std::filesystem::path();
 }
 
 std::filesystem::path asset(std::string_view relative) {

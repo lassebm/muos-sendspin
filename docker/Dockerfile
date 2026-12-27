@@ -9,17 +9,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git ca-certificates curl pkg-config pipx shellcheck \
     && rm -rf /var/lib/apt/lists/*
 
-# SDL 2.28.5, matching the device's /usr/lib/libSDL2-2.0.so.0.2800.5 (same SONAME and API; muOS's
-# patches change behaviour). We compile and link against it but never ship it: at runtime the
-# binary loads the device's own patched copy.
-ARG SDL_VERSION=2.28.5
-RUN curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL2-${SDL_VERSION}.tar.gz" \
+# SDL 3.4.22, matching the device's /usr/lib/libSDL3.so.0.4.22 (same SONAME and API; muOS's patches
+# change behaviour). We compile and link against it but never ship it: at runtime the binary loads
+# the device's own patched copy. So it needs no working video or audio driver here.
+ARG SDL_VERSION=3.4.22
+RUN curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz" \
         | tar -xz -C /tmp \
-    && cmake -S /tmp/SDL2-${SDL_VERSION} -B /tmp/sdl-build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/sdl2 \
-        -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF \
+    && cmake -S /tmp/SDL3-${SDL_VERSION} -B /tmp/sdl-build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/sdl3 -DCMAKE_INSTALL_LIBDIR=lib \
+        -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
     && cmake --build /tmp/sdl-build && cmake --install /tmp/sdl-build \
-    && rm -rf /tmp/SDL2-${SDL_VERSION} /tmp/sdl-build
+    && rm -rf /tmp/SDL3-${SDL_VERSION} /tmp/sdl-build
 
 # The lint's clang tools, pinned: their output changes between versions. Bump both together. After
 # SDL, so a bump doesn't rebuild it.

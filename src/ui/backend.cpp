@@ -7,7 +7,7 @@ namespace ui {
 Backend::Backend(SDL_Renderer* renderer, int w, int h) : renderer_(renderer), w_(w), h_(h) {
     if (!lv_is_initialized()) {
         lv_init();
-        lv_tick_set_cb([] { return SDL_GetTicks(); });
+        lv_tick_set_cb([] { return static_cast<uint32_t>(SDL_GetTicks()); });
     }
     display_ = lv_display_create(w, h);  // XRGB8888: LV_COLOR_FORMAT_DEFAULT (lv_conf.h)
     lv_display_set_driver_data(display_, this);
@@ -102,7 +102,7 @@ bool Backend::update() {
     const bool changed = flushed_;
     flushed_ = false;
     if (changed) ++frames_;
-    const uint64_t now = SDL_GetTicks64();
+    const uint64_t now = SDL_GetTicks();
     if (now - frames_since_ms_ >= 10000) {  // a static screen should draw ~nothing
         logx::debug(SDL_LOG_CATEGORY_RENDER, "lvgl: {} frames in {:.1f} s", frames_,
                     static_cast<double>(now - frames_since_ms_) / 1000.0);
@@ -113,7 +113,7 @@ bool Backend::update() {
 }
 
 void Backend::draw() {
-    SDL_RenderCopy(renderer_, texture_, nullptr, nullptr);
+    SDL_RenderTexture(renderer_, texture_, nullptr, nullptr);
 }
 
 }  // namespace ui

@@ -55,7 +55,7 @@ public:
 
     /// The player-name editor is open: a physical keyboard types into it.
     [[nodiscard]] bool text_entry() const { return page_ == Page::Name; }
-    /// Typed text (SDL_TEXTINPUT) for the editor.
+    /// Typed text (SDL_EVENT_TEXT_INPUT) for the editor.
     void type_text(std::string_view utf8);
     /// Editing keys of a physical keyboard while the editor is open. Returns false for keys
     /// that should go through the normal mapping (arrows move over the on-screen keys).
@@ -147,7 +147,7 @@ private:
     // Overlays
     lv_obj_t* osd_ = nullptr;
     lv_obj_t *osd_label_ = nullptr, *osd_value_ = nullptr, *osd_bar_ = nullptr;
-    uint64_t osd_until_ms_ = 0;  // SDL_GetTicks64() time
+    uint64_t osd_until_ms_ = 0;  // SDL_GetTicks() time
     lv_obj_t* pair_ = nullptr;
     lv_obj_t *pair_head_ = nullptr, *pair_code_ = nullptr, *pair_hint_ = nullptr;
     lv_obj_t* pair_qr_ = nullptr;  // the pairing code as a QR code, when the server asked for one

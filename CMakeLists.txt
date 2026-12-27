@@ -11,7 +11,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
-option(MUOS_DEVICE "Build for the muOS device (inside docker/, against upstream SDL 2.28.5)" OFF)
+option(MUOS_DEVICE "Build for the muOS device (inside docker/, against upstream SDL 3.4.22)" OFF)
 if(MUOS_DEVICE)
     # Each function and object in its own section, so the link drops what's unused (--gc-sections
     # below). Set before the dependencies are added, so it covers them too.
@@ -58,26 +58,23 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(lvgl)
 
 # ------------------------------------------------------------------------------
-# SDL2
+# SDL3
 # ------------------------------------------------------------------------------
-# Desktops: the system's SDL2 (Homebrew's is sdl2-compat). Device: the device's own patched
-# libSDL2 (muOS's patches add rotation and controller mapping). Device SDL is 2.28.5, so don't use
-# any API newer than that.
+# Desktops: the system's SDL3. Device: the device's own patched libSDL3 (muOS's patches add its
+# display driver, rotation and button order). Device SDL is 3.4.22, so don't use any API newer than
+# that.
 if(MUOS_DEVICE)
-    # Compile and link against upstream SDL 2.28.5, built into the docker image. muOS's patched
-    # libSDL2 has the same SONAME and API (its patches change behaviour; it exports a superset:
-    # checked, every SDL symbol we use is in both). At runtime the SONAME resolves to the device's
-    # /usr/lib copy: no rpath, never bundle SDL. Pinning the version keeps any API newer than the
-    # device's out at compile time.
-    set(SDL2_INCLUDE_DIR "/opt/sdl2/include/SDL2" CACHE PATH "SDL 2.28.5 headers")
-    set(SDL2_LINK_LIB "/opt/sdl2/lib/libSDL2-2.0.so.0" CACHE FILEPATH "SDL 2.28.5 library to link against")
-    add_library(SDL2::SDL2 SHARED IMPORTED)
-    set_target_properties(SDL2::SDL2 PROPERTIES
-        IMPORTED_LOCATION "${SDL2_LINK_LIB}"
-        IMPORTED_SONAME "libSDL2-2.0.so.0"
-        INTERFACE_INCLUDE_DIRECTORIES "${SDL2_INCLUDE_DIR}")
+    # Compile and link against upstream SDL 3.4.22, built into the docker image; muOS builds the same
+    # version with the same SONAME and API. At runtime the SONAME resolves to the device's /usr/lib
+    # copy: no rpath, never bundle SDL. Pinning the version keeps any API newer than the device's
+    # out at compile time.
+    add_library(SDL3::SDL3 SHARED IMPORTED)
+    set_target_properties(SDL3::SDL3 PROPERTIES
+        IMPORTED_LOCATION "/opt/sdl3/lib/libSDL3.so.0"
+        IMPORTED_SONAME "libSDL3.so.0"
+        INTERFACE_INCLUDE_DIRECTORIES "/opt/sdl3/include")
 else()
-    find_package(SDL2 REQUIRED CONFIG)
+    find_package(SDL3 3.2 REQUIRED CONFIG)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -90,7 +87,6 @@ add_executable(muos-sendspin
     src/net/discovery.cpp
     src/net/mdns_responder.cpp
     src/net/netinfo.cpp
-    src/platform/alsa.cpp
     src/platform/input.cpp
     src/platform/log.cpp
     src/platform/muos.cpp
@@ -127,20 +123,20 @@ target_compile_definitions(muos-sendspin PRIVATE MUOS_SENDSPIN_GITHUB="${github_
 target_compile_options(muos-sendspin PRIVATE -Wall -Wextra)
 set_source_files_properties(src/player/stb_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
 
-target_link_libraries(muos-sendspin PRIVATE SDL2::SDL2 sendspin lvgl)
+target_link_libraries(muos-sendspin PRIVATE SDL3::SDL3 sendspin lvgl)
 if(APPLE)
-    # CoreAudio: query the output latency SDL2 doesn't expose (audio_sdl.cpp).
+    # CoreAudio: query the output latency SDL doesn't expose (audio_sdl.cpp).
     target_link_libraries(muos-sendspin PRIVATE "-framework CoreAudio")
 endif()
 if(MUOS_DEVICE)
     # The code's device/desktop choices (fullscreen, where state lives, ...) key on this; the
     # platform's own APIs (CoreAudio, Bonjour, ...) key on the OS.
     target_compile_definitions(muos-sendspin PRIVATE MUOS_DEVICE)
-    # Only glibc (<= the device's 2.44) and libSDL2 (the device's) stay dynamic. libSDL2's own
-    # dependencies (ALSA, ...) exist only on the device, hence --allow-shlib-undefined.
+    # Only glibc (<= the device's 2.44) and libSDL3 (the device's) stay dynamic. libSDL3's own
+    # dependencies (Mali EGL, ...) exist only on the device, hence --allow-shlib-undefined.
     target_link_options(muos-sendspin PRIVATE -static-libstdc++ -static-libgcc -Wl,--allow-shlib-undefined
                         -Wl,--gc-sections)
-    # No rpath: libSDL2-2.0.so.0 must resolve to the device's /usr/lib copy (muOS-patched).
+    # No rpath: libSDL3.so.0 must resolve to the device's /usr/lib copy (muOS-patched).
     set_target_properties(muos-sendspin PROPERTIES SKIP_BUILD_RPATH ON)
 endif()
 

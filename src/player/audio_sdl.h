@@ -1,6 +1,6 @@
 #pragma once
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -11,7 +11,7 @@
 #include <vector>
 
 /// Lock-free single-producer/single-consumer byte ring. The producer is the sendspin sync thread
-/// (on_audio_write), the consumer the SDL audio callback.
+/// (on_audio_write), the consumer the SDL audio stream's callback.
 class SpscRing {
 public:
     explicit SpscRing(size_t capacity = 16384);
@@ -39,13 +39,13 @@ private:
 class SdlAudioSink {
 public:
     struct Options {
-        int buffer_frames = 1024;  // SDL device buffer (power of two)
+        int buffer_frames = 1024;  // SDL device buffer
         int os_latency_us = -1;    // output latency below SDL; -1 = platform default (see audio_sdl.cpp)
 
-        // Device buffers SDL keeps queued ahead of the one the callback is filling. macOS
-        // (sdl2-compat on SDL3's CoreAudio backend): 2, by ear against other Sendspin players (1
-        // buffer + CoreAudio latency left the Mac ~20 ms late = one 1024-frame buffer at 44.1 kHz).
-        // Elsewhere 1: the device's measured 62 ms below SDL (audio_sdl.cpp) was taken with 1 queued
+        // Device buffers SDL keeps queued ahead of the one the callback is filling. macOS (SDL's
+        // CoreAudio backend): 2, by ear against other Sendspin players (1 buffer + CoreAudio latency
+        // left the Mac ~20 ms late = one 1024-frame buffer at 44.1 kHz).
+        // Elsewhere 1: the device's measured 25 ms below SDL (audio_sdl.cpp) was taken with 1 queued
         // buffer and buffer_frames = 1024, so the three are coupled: changing either value means
         // re-measuring with tools/sync/.
 #ifdef __APPLE__
@@ -86,6 +86,11 @@ public:
     /// (the latency below SDL plus the buffer being filled and the queued ones).
     [[nodiscard]] int64_t expected_output_latency_us(uint32_t sample_rate) const;
 
+    /// True once after the device was found consuming audio at the wrong speed (muOS only): some
+    /// seconds after waking, when the network is back, 2612's PipeWire can get stuck 0.3-0.9% fast,
+    /// discarding the excess. Sync is then lost about every second until the device is reopened.
+    [[nodiscard]] bool take_rate_fault() { return rate_fault_.exchange(false, std::memory_order_relaxed); }
+
     void set_volume(uint8_t volume);  // 0..100
     void set_muted(bool muted);
 
@@ -93,18 +98,20 @@ public:
     std::function<void(uint32_t frames, int64_t finish_us)> on_frames_played;
 
 private:
-    static void sdl_callback(void* user, Uint8* stream, int len);
+    static void SDLCALL sdl_callback(void* user, SDL_AudioStream* stream, int additional, int total);
     [[nodiscard]] int64_t latency_below_sdl_us() const;
-    void fill(Uint8* stream, int len);
+    void fill(SDL_AudioStream* stream, size_t len);
     void update_multiplier();
+    void check_rate();
 
     Options opt_;
     SpscRing ring_;
-    SDL_AudioDeviceID dev_ = 0;
+    SDL_AudioStream* stream_ = nullptr;  // with its own device, which it opens and closes
+    std::vector<uint8_t> chunk_;         // what the callback hands SDL (callback only while open)
     uint32_t rate_ = 0;
     uint8_t channels_ = 0;
     size_t bytes_per_frame_ = 0;
-    int obtained_frames_ = 0;
+    int device_frames_ = 0;  // the device's buffer, in frames at rate_
 
     std::mutex write_mutex_;
     std::condition_variable write_cv_;
@@ -125,5 +132,10 @@ private:
     int64_t frames_consumed_ = 0;
     double anchor_us_ = 0;
     bool anchor_valid_ = false;
+    // The speed check's current window (audio callback thread only; reset in configure()).
+    int64_t rate_window_us_ = 0;      // its start; 0: none yet
+    int64_t rate_window_frames_ = 0;  // frames_consumed_ then
+    int rate_windows_off_ = 0;        // windows in a row that were off: + too fast, - too slow
+    std::atomic<bool> rate_fault_{false};
     int64_t platform_latency_us_;  // refreshed in configure() before the device starts
 };

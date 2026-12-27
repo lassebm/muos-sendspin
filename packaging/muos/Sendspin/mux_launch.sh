@@ -9,8 +9,6 @@
 APP_BIN="muos-sendspin"
 SETUP_APP "$APP_BIN" ""
 
-SETUP_STAGE_OVERLAY
-
 # --- Sendspin -----------------------------------------------------------------
 # The bind-mounted runtime path (Application Runner guide): muOS maps it to SD2 or SD1.
 APP_DIR="/run/muos/storage/application/Sendspin"

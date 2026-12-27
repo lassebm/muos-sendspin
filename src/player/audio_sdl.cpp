@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
+#include <string>
 
 #ifdef __APPLE__
 #include <CoreAudio/CoreAudio.h>
@@ -85,7 +87,7 @@ bool ca_get(AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjectPrope
 }
 
 /// Output latency CoreAudio reports for the default device: hardware latency + safety offset +
-/// IO buffer + stream latency. SDL2 hides all of this, so without it we'd report audio as
+/// IO buffer + stream latency. SDL hides all of this, so without it we'd report audio as
 /// finishing earlier than it really does and play late relative to other players.
 int64_t platform_output_latency_us() {
     AudioObjectID dev = kAudioObjectUnknown;
@@ -113,12 +115,11 @@ int64_t platform_output_latency_us() {
     return static_cast<int64_t>(1e6 * total / rate);
 }
 #elifdef MUOS_DEVICE
-/// SDL's ALSA backend hides the PCM handle, and the muOS stack (ALSA pipewire plugin -> PipeWire
-/// graph with an adaptive 256..2048 quantum -> sunxi codec) reports nothing usable, so this is
-/// measured: 62 ms on an RG35XX H, muOS 2606.0, 1024-frame SDL buffer, 1 queued buffer, mic +
-/// click track against a HA Voice (measured with tools/sync/; override with --audio-os-latency).
+/// SDL doesn't report the latency of what's below it (PipeWire graph -> sunxi codec), so this is
+/// measured: 25 ms on an RG35XX H with muOS 2612, 1024-frame SDL buffer, 1 queued buffer, mic + click
+/// track against a HA Voice (measured with tools/sync/; override with --audio-os-latency).
 int64_t platform_output_latency_us() {
-    return 62000;
+    return 25000;
 }
 #else
 /// Linux desktops: nothing measured (it depends on the sound server and the hardware); tune with
@@ -147,7 +148,7 @@ bool SdlAudioSink::configure(uint32_t sample_rate, uint8_t channels, uint8_t bit
         logx::error("audio: unsupported bit depth {} (only 16 is advertised)", bits);
         return false;
     }
-    if (dev_ != 0 && rate_ == sample_rate && channels_ == channels) {
+    if (stream_ && rate_ == sample_rate && channels_ == channels) {
         flush();  // same format: keep the device running, start the new stream from empty
         return true;
     }
@@ -157,24 +158,26 @@ bool SdlAudioSink::configure(uint32_t sample_rate, uint8_t channels, uint8_t bit
     channels_ = channels;
     bytes_per_frame_ = static_cast<size_t>(channels) * 2;
 
-    SDL_AudioSpec want{};
-    want.freq = static_cast<int>(sample_rate);
-    want.format = AUDIO_S16LSB;
-    want.channels = channels;
-    want.samples = static_cast<Uint16>(opt_.buffer_frames);
-    want.callback = &SdlAudioSink::sdl_callback;
-    want.userdata = this;
-    SDL_AudioSpec have{};
-    // No ALLOW_* flags: SDL converts to whatever the hardware wants, so the callback always
-    // sees exactly the stream format and frame counts map 1:1 to sendspin frames.
-    dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-    if (dev_ == 0) {
-        logx::error("audio: SDL_OpenAudioDevice({} Hz, {} ch): {}", sample_rate, channels, SDL_GetError());
+    // SDL converts to whatever the device wants, so the callback always deals in exactly the stream
+    // format and frame counts map 1:1 to sendspin frames.
+    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = channels, .freq = static_cast<int>(sample_rate)};
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(opt_.buffer_frames).c_str());
+    stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &SdlAudioSink::sdl_callback, this);
+    if (!stream_) {
+        logx::error("audio: SDL_OpenAudioDeviceStream({} Hz, {} ch): {}", sample_rate, channels, SDL_GetError());
         return false;
     }
-    obtained_frames_ = have.samples;
+    SDL_AudioSpec device{};
+    device_frames_ = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &device_frames_) && device.freq > 0)
+        device_frames_ = static_cast<int>(int64_t{device_frames_} * sample_rate / device.freq);
+    if (device_frames_ <= 0) device_frames_ = opt_.buffer_frames;
+    chunk_.resize(2 * static_cast<size_t>(device_frames_) * bytes_per_frame_);  // no allocation in the callback
     frames_consumed_ = 0;
     anchor_valid_ = false;
+    rate_window_us_ = 0;
+    rate_windows_off_ = 0;
+    rate_fault_.store(false, std::memory_order_relaxed);
     platform_latency_us_ = latency_below_sdl_us();
 
     // Small ring (as in the sendspin-cpp reference sink): backpressure comes from the callback
@@ -182,15 +185,15 @@ bool SdlAudioSink::configure(uint32_t sample_rate, uint8_t channels, uint8_t bit
     // buffers so the callback never starves on scheduling jitter.
     {
         std::scoped_lock lock(write_mutex_);
-        ring_.resize(std::max<size_t>(16384, 4 * static_cast<size_t>(obtained_frames_) * bytes_per_frame_));
+        ring_.resize(std::max<size_t>(16384, 4 * static_cast<size_t>(device_frames_) * bytes_per_frame_));
         writable_ = true;
     }
     write_cv_.notify_all();  // a write() waiting for a device
 
-    logx::info("audio: {}, {} Hz {} ch s16, device buffer {} frames ({:.1f} ms) x{} queued",
-               SDL_GetCurrentAudioDriver(), sample_rate, channels, obtained_frames_,
-               1000.0 * obtained_frames_ / sample_rate, opt_.queued_buffers);
-    SDL_PauseAudioDevice(dev_, 0);
+    logx::info("audio: {}, {} Hz {} ch s16, device {} Hz, buffer {} frames ({:.1f} ms) x{} queued",
+               SDL_GetCurrentAudioDriver(), sample_rate, channels, device.freq, device_frames_,
+               1000.0 * device_frames_ / sample_rate, opt_.queued_buffers);
+    SDL_ResumeAudioStreamDevice(stream_);  // it opens paused
     return true;
 }
 
@@ -201,19 +204,19 @@ void SdlAudioSink::close() {
         ++closes_;
     }
     write_cv_.notify_all();
-    if (dev_ != 0) {
-        SDL_CloseAudioDevice(dev_);  // waits for a running callback
-        dev_ = 0;
+    if (stream_) {
+        SDL_DestroyAudioStream(stream_);  // closes the device; waits for a running callback
+        stream_ = nullptr;
     }
     std::scoped_lock lock(write_mutex_);
     ring_.reset();
 }
 
 void SdlAudioSink::flush() {
-    std::scoped_lock lock(write_mutex_);       // no producer mid-write
-    if (dev_ != 0) SDL_LockAudioDevice(dev_);  // no callback mid-read (it notifies within the read)
+    std::scoped_lock lock(write_mutex_);        // no producer mid-write
+    if (stream_) SDL_LockAudioStream(stream_);  // no callback mid-read (it notifies within the read)
     ring_.reset();
-    if (dev_ != 0) SDL_UnlockAudioDevice(dev_);
+    if (stream_) SDL_UnlockAudioStream(stream_);
 }
 
 int64_t SdlAudioSink::expected_output_latency_us(uint32_t sample_rate) const {
@@ -244,30 +247,56 @@ size_t SdlAudioSink::write(const uint8_t* data, size_t len, uint32_t timeout_ms)
     return total;
 }
 
-void SdlAudioSink::sdl_callback(void* user, Uint8* stream, int len) {
-    static_cast<SdlAudioSink*>(user)->fill(stream, len);
+void SDLCALL SdlAudioSink::sdl_callback(void* user, SDL_AudioStream* stream, int additional, int /*total*/) {
+    if (additional > 0) static_cast<SdlAudioSink*>(user)->fill(stream, static_cast<size_t>(additional));
 }
 
-void SdlAudioSink::fill(Uint8* stream, int len) {
+/// Compares the frames consumed with the raw clock, which time sync doesn't adjust (it speeds up or
+/// slows down the steady clock), in windows of 5 s. Two in a row off the same way are a fault: one
+/// late callback shifts two windows in opposite directions, and a real clock is within 0.02%.
+void SdlAudioSink::check_rate() {
+    constexpr int64_t kWindowUs = 5'000'000;
+    constexpr double kMaxError = 0.0015;
+    timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0) return;
+    const int64_t now = (int64_t{ts.tv_sec} * 1'000'000) + (ts.tv_nsec / 1000);
+    if (rate_window_us_ != 0 && now - rate_window_us_ < kWindowUs) return;
+    if (rate_window_us_ != 0) {
+        const double played_us = static_cast<double>(frames_consumed_ - rate_window_frames_) * 1e6 / rate_;
+        const double error = played_us / static_cast<double>(now - rate_window_us_) - 1.0;
+        if (error > kMaxError) rate_windows_off_ = std::max(rate_windows_off_, 0) + 1;
+        else if (error < -kMaxError) rate_windows_off_ = std::min(rate_windows_off_, 0) - 1;
+        else rate_windows_off_ = 0;
+        if (std::abs(rate_windows_off_) == 2) rate_fault_.store(true, std::memory_order_relaxed);
+    }
+    rate_window_us_ = now;
+    rate_window_frames_ = frames_consumed_;
+}
+
+void SdlAudioSink::fill(SDL_AudioStream* stream, size_t len) {
     const int64_t t = now_us();
-    const size_t got = ring_.read(stream, static_cast<size_t>(len));
+#ifdef MUOS_DEVICE
+    check_rate();
+#endif
+    if (chunk_.size() < len) chunk_.resize(len);
+    const size_t got = ring_.read(chunk_.data(), len);
     write_cv_.notify_one();
 
     const uint64_t gain = multiplier_.load(std::memory_order_relaxed);
     if (gain < (uint64_t{1} << 32)) {
-        auto* s = reinterpret_cast<int16_t*>(stream);
+        auto* s = reinterpret_cast<int16_t*>(chunk_.data());
         const size_t count = got / 2;
         const auto g = static_cast<int64_t>(gain);
         for (size_t i = 0; i < count; ++i)
             s[i] = static_cast<int16_t>((static_cast<int64_t>(s[i]) * g + (int64_t{1} << 31)) >> 32);
     }
 
-    if (bytes_per_frame_ == 0) return;
+    SDL_PutAudioStreamData(stream, chunk_.data(), static_cast<int>(len));
     // Every requested frame is consumed by the device, silence included, so the frame count is a
     // continuous sample clock. Fit the anchor to it: jump on large disagreement (start, stall,
     // device change), otherwise follow slowly (time constant ~1 s at ~45 callbacks/s).
     const int64_t first_frame = frames_consumed_;
-    frames_consumed_ += static_cast<int64_t>(static_cast<size_t>(len) / bytes_per_frame_);
+    frames_consumed_ += static_cast<int64_t>(len / bytes_per_frame_);
     const double us_per_frame = 1e6 / rate_;
     const double anchor_now = static_cast<double>(t) - static_cast<double>(first_frame) * us_per_frame;
     if (!anchor_valid_ || std::abs(anchor_now - anchor_us_) > 50000.0) {
@@ -279,12 +308,12 @@ void SdlAudioSink::fill(Uint8* stream, int len) {
 
     if (got > 0 && on_frames_played) {
         const auto frames = static_cast<uint32_t>(got / bytes_per_frame_);
-        // SDL2 has no DAC timestamp. The buffer we are filling starts playing once the buffers
+        // SDL has no DAC timestamp. The buffer we are filling starts playing once the buffers
         // SDL already queued have drained (plus the OS latency below SDL); our real frames sit at
         // its start. Its nominal start time comes from the smoothed anchor, not the wake-up time.
         const double start_us = anchor_us_ + static_cast<double>(first_frame) * us_per_frame;
         const double ahead_us =
-            static_cast<double>(opt_.queued_buffers * obtained_frames_ + static_cast<int>(frames)) * us_per_frame;
+            static_cast<double>(opt_.queued_buffers * device_frames_ + static_cast<int>(frames)) * us_per_frame;
         const int64_t finish = static_cast<int64_t>(start_us + ahead_us) + platform_latency_us_ +
                                extra_latency_us_.load(std::memory_order_relaxed);
         on_frames_played(frames, finish);

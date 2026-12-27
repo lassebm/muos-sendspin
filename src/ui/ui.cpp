@@ -5,7 +5,7 @@
 #include "ui/layout.h"
 #include "version.h"
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cmath>
@@ -868,8 +868,9 @@ void Ui::refresh_page(const PlayerStatus& st, const Extras& x) {
         case Page::Info: {
             title = "Info";
             selectable = false;
-            std::string volume = st.has_controller ? std::format("player {}, group {}", st.volume, st.group_volume)
-                                                   : std::to_string(st.volume);
+            std::string volume = st.has_controller && st.group_volume != st.volume
+                                     ? std::format("player {}, group {}", st.volume, st.group_volume)
+                                     : std::to_string(st.volume);
             if (st.muted) volume += ", muted";
             rows = {
                 {"Version", MUOS_SENDSPIN_VERSION},
@@ -1141,7 +1142,7 @@ bool Ui::text_key(SDL_Keycode key) {
         case SDLK_RIGHT:
         case SDLK_UP:
         case SDLK_DOWN: return false;  // move over the on-screen keys
-        default: return true;          // printable keys arrive as SDL_TEXTINPUT
+        default: return true;          // printable keys arrive as SDL_EVENT_TEXT_INPUT
     }
 }
 
@@ -1168,7 +1169,7 @@ void Ui::show_volume(std::string_view lbl, int value) {
     set_text(osd_label_, lbl);
     set_text(osd_value_, std::to_string(value));
     lv_bar_set_value(osd_bar_, value, LV_ANIM_OFF);
-    osd_until_ms_ = SDL_GetTicks64() + kVolumeOsdMs;
+    osd_until_ms_ = SDL_GetTicks() + kVolumeOsdMs;
     show(osd_, true);
 }
 
@@ -1234,7 +1235,7 @@ void Ui::update_now_playing(const PlayerStatus& st, const NowPlayingView& v, boo
     // Long texts scroll for a while after they change (enough to read them), then settle to "…":
     // a scrolling label redraws every frame, which a static screen shouldn't pay for.
     const std::string title = v.title.empty() ? "Nothing playing" : v.title;
-    const uint64_t now = SDL_GetTicks64();
+    const uint64_t now = SDL_GetTicks();
     const auto differs = [&](lv_obj_t* o, const std::string& text) {
         const auto it = texts_.find(o);
         return it == texts_.end() || it->second != text;
@@ -1489,7 +1490,7 @@ void Ui::update(const PlayerStatus& st, const Extras& x) {
         update_now_playing(st, view, x.pointer);
     }
 
-    if (osd_until_ms_ && SDL_GetTicks64() >= osd_until_ms_) {
+    if (osd_until_ms_ && SDL_GetTicks() >= osd_until_ms_) {
         osd_until_ms_ = 0;
         show(osd_, false);
     }

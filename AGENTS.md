@@ -1,8 +1,9 @@
 # Working on muos-sendspin
 
 A Sendspin receiver for muOS handhelds: C++23, [sendspin-cpp](https://github.com/Sendspin/sendspin-cpp)
-for the protocol, SDL2 for video, input and audio, LVGL 9.6 for the UI. Target: Anbernic RG35XX H
-(H700, aarch64, 640×480, muOS 2606.0). Developed and runnable on macOS and Linux desktops. User-facing docs: README.md.
+for the protocol, SDL3 for video, input and audio, LVGL 9.6 for the UI. Target: Anbernic RG35XX H
+(H700, aarch64, 640×480, muOS 2612 Full Release; older versions aren't supported). Developed and
+runnable on macOS and Linux desktops. User-facing docs: README.md.
 
 ## Layout
 
@@ -12,12 +13,12 @@ src/app/       main, command line (std::expected), App: SDL window, event loop, 
 src/player/    SendspinService (SDK client, roles, callbacks → PlayerStatus), SDL audio sink and its
                latency model, artwork decode, settings.ini
 src/net/       mDNS: Bonjour on macOS, our own responder on the device; local IPv4 watching
-src/platform/  input mapping, logging, paths, muOS idle-inhibit files, ALSA configuration
+src/platform/  input mapping, logging, paths, muOS idle-inhibit files
 src/ui/        LVGL ↔ SDL backend, the screens (ui.cpp), theme from artwork, layout, glyphs
 packaging/     the muOS app folder (mux_launch.sh, mux_lang.ini; the icon is the theme's "music" glyph)
 assets/        bundled fonts (Noto Sans, OFL; Symbols.ttf: the LV_SYMBOL_* glyphs we use, a subset of
-               LVGL's Font Awesome 5, so they scale) and the lean ALSA configuration
-docker/        device build container (arm64 Debian, upstream SDL 2.28.5)
+               LVGL's Font Awesome 5, so they scale)
+docker/        device build container (arm64 Debian, upstream SDL 3.4.22)
 scripts/       device (build, lint, deploy) and lint (the Makefile's targets call them)
 third_party/   stb_image (its commit is in COMMIT)
 tools/sync/    measuring sync against another player with a microphone
@@ -33,7 +34,7 @@ Use the Makefile's targets; they are what CI runs too.
 
 - `make`: build for this machine (`build/`). `make run` / `make demo`, with `ARGS="..."` for options.
 - `make device-build`: the muOS package in an arm64 Debian trixie container (GCC 14, glibc 2.41 ≤ the
-  device's 2.44, upstream SDL 2.28.5). Output: `dist/Sendspin/` and `dist/Sendspin.zip`.
+  device's 2.44, upstream SDL 3.4.22). Output: `dist/Sendspin/` and `dist/Sendspin.zip`.
 - Versions come from git tags (`git describe`, cmake/version.cmake): `1.2.0` on tag `v1.2.0`,
   `1.2.0-3-gabc1234` after it, `-dirty` with local changes. Releasing is pushing a `vX.Y.Z` tag;
   CI builds the package and publishes the release with `Sendspin.zip`.
@@ -76,9 +77,10 @@ Use the Makefile's targets; they are what CI runs too.
 - Latest stable C++ and current library APIs: std::format/print, std::expected, std::filesystem,
   RAII, std::span/string_view. Deprecation warnings are bugs. Apple's libc++ lacks
   `std::views::enumerate`.
-- SDL is the exception: the device's patched libSDL2 2.28.5 is linked dynamically (it provides
-  rotation and the user's controller mapping). Never bundle or statically link SDL, set no rpath, and
-  use no SDL API newer than 2.28. Use the GameController API, not raw joysticks.
+- SDL is the exception: the device's patched libSDL3 3.4.22 is linked dynamically (it provides the
+  display driver, rotation and the button order the user's controller mapping expects). Never bundle
+  or statically link SDL, set no rpath, and use no SDL API newer than 3.4. Use the Gamepad API, not
+  raw joysticks.
 - No new runtime dependencies on the device: LVGL, stb_image and the fonts are built in or bundled.
 - Responsive layout: sizes come from the screen (`ui/layout.*`), never a hardcoded 640×480. Check
   landscape, square and portrait, down to 480×320.
@@ -91,7 +93,7 @@ Use the Makefile's targets; they are what CI runs too.
   rewrites their text: compare against our own copy (`Ui::set_text`).
 - Sizes read back before LVGL's layout pass are 0 (`lv_obj_get_width`).
 - Drawing is change-driven: a frame is presented only when LVGL flushed something. Keep it that way
-  (CPU on the device: ~3.4% idle, ~9-12% playing).
+  (CPU on the device: ~1% idle, ~4-5% playing).
 - LVGL 9.6.0 logs `lv_image_src_get_type: … invalid magic` when deleting a canvas (QR codes); an
   upstream bug, harmless, fixed after 9.6.0.
 
@@ -104,10 +106,17 @@ Use the Makefile's targets; they are what CI runs too.
 - After a UI change, look at a real frame from the device and measure before calling it right.
 
 **Audio and sync**
-- Output latency below SDL is measured, not guessed: 62 ms on muOS (ALSA → PipeWire), CoreAudio's
-  report on macOS, nothing measured on Linux desktops (0). Re-measure with `tools/sync/` after
-  touching the audio path.
+- On the device SDL plays straight to PipeWire (`SDL_HINT_AUDIO_DRIVER`); ALSA is only the fallback.
+- Output latency below SDL is measured, not guessed: 25 ms on muOS (2612, SDL3 over PipeWire),
+  CoreAudio's report on macOS, nothing measured on Linux desktops (0). Re-measure with `tools/sync/`
+  after touching the audio path.
 - The ring buffer must be flushed synchronously inside `on_stream_start/end`.
+- After a suspend, muOS 2612 corrects the clock once the network is back (0.5 s in 12 s, or 0.9 s in
+  over 3 minutes). That slews CLOCK_MONOTONIC, which skews the SDK's clock estimate and can leave a
+  playing PipeWire 0.3-0.9% fast (`pw-record` against the PCM's `hw_ptr`), losing sync every second
+  until the audio device is reopened. So `ClockSettle` holds off connecting until the clock has
+  settled (15 s at most), running `chronyc makestep` to finish the correction at once; `check_rate`
+  in the sink is the safety net.
 - The startup lead we ask servers for (`required_lead_time_ms`) is derived from the output
   latency; it moves with `--audio-os-latency`, the SDL buffer size and the queued buffers.
 - Idle: hold muOS's `idle_{game,sleep}_inhibit` (our PID) only while playing. Never use muOS's

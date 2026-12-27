@@ -1,7 +1,6 @@
 #include "app/app.h"
 
 #include "net/netinfo.h"
-#include "platform/alsa.h"
 #include "platform/input.h"
 #include "platform/log.h"
 #include "platform/muos.h"
@@ -12,7 +11,7 @@
 #include "ui/ui.h"
 #include "version.h"
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -30,15 +29,6 @@
 namespace app {
 
 namespace {
-
-#ifdef MUOS_DEVICE
-// Exclusive fullscreen at the display's mode, as always on the device: muOS's patched SDL
-// (rotation) creates a second renderer with desktop fullscreen.
-constexpr Uint32 kFullscreen = SDL_WINDOW_FULLSCREEN;
-#else
-// Fullscreen at the desktop's own mode: an exclusive one would drop macOS to a non-Retina mode.
-constexpr Uint32 kFullscreen = SDL_WINDOW_FULLSCREEN_DESKTOP;
-#endif
 
 // Signals: SIGINT/SIGTERM quit cleanly, SIGHUP saves a screenshot of the next frame (remote
 // testing), SIGUSR1/SIGUSR2 tune latency by +/-10 ms (scripted sync tests). Lock-free atomics: the
@@ -60,28 +50,32 @@ void install_signal_handlers() {
 struct SdlDeleter {
     void operator()(SDL_Window* w) const { SDL_DestroyWindow(w); }
     void operator()(SDL_Renderer* r) const { SDL_DestroyRenderer(r); }
-    void operator()(SDL_Surface* s) const { SDL_FreeSurface(s); }
+    void operator()(SDL_Surface* s) const { SDL_DestroySurface(s); }
 };
 using WindowPtr = std::unique_ptr<SDL_Window, SdlDeleter>;
 using RendererPtr = std::unique_ptr<SDL_Renderer, SdlDeleter>;
 
 /// SDL_Init / SDL_Quit.
 struct SdlSession {
-    bool ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) == 0;
+    bool ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
     SdlSession() = default;
     ~SdlSession() { SDL_Quit(); }
     SdlSession(const SdlSession&) = delete;
     SdlSession& operator=(const SdlSession&) = delete;
 };
 
-bool save_screenshot(SDL_Renderer* r, int w, int h, const std::filesystem::path& path) {
-    const std::unique_ptr<SDL_Surface, SdlDeleter> s(
-        SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888));
-    const bool ok = s && SDL_RenderReadPixels(r, nullptr, SDL_PIXELFORMAT_ARGB8888, s->pixels, s->pitch) == 0 &&
-                    SDL_SaveBMP(s.get(), path.c_str()) == 0;
+bool save_screenshot(SDL_Renderer* r, const std::filesystem::path& path) {
+    const std::unique_ptr<SDL_Surface, SdlDeleter> s(SDL_RenderReadPixels(r, nullptr));
+    const bool ok = s && SDL_SaveBMP(s.get(), path.c_str());
     if (ok) logx::info("saved {}", path.string());
     else logx::error("screenshot: {}", SDL_GetError());
     return ok;
+}
+
+int touch_devices() {
+    int count = 0;
+    SDL_free(SDL_GetTouchDevices(&count));
+    return count;
 }
 
 // --- demo: mock content for layout work without a server -----------------------------------------
@@ -199,7 +193,7 @@ private:
 /// one when the other changes), so only the kind the user is adjusting is shown. Changes made
 /// elsewhere show too, once the connection has settled: never for the values a (re)connection
 /// starts with (the server sends a placeholder, then the real volume), nor those of joining or
-/// leaving a group.
+/// leaving a group. While both volumes are the same, as for a player on its own, it's just "Volume".
 class VolumeOsdPolicy {
 public:
     enum class Kind { Group, Player };
@@ -222,14 +216,28 @@ public:
         const bool local = now < focus_until_ms_;
         const bool may_show = local || now >= settled_ms_;
         const Kind wanted = local ? focus_ : st.has_controller ? Kind::Group : Kind::Player;
+        const bool equal = !st.has_controller || st.group_volume == st.volume;
+        if (!equal) equal_since_ms_ = 0;
+        else if (!equal_since_ms_) equal_since_ms_ = now;
 
         std::optional<std::pair<std::string_view, int>> shown;
+        // While the user adjusts one, the other follows only once the server has answered. So they
+        // may differ for a moment without meaning it; but when changing the group makes them equal
+        // (all at 100, say) and they stay so, say it at once.
+        if (!local) {
+            same_ = equal;
+        } else if (!same_ && focus_ == Kind::Group && equal && now - equal_since_ms_ >= 300) {
+            same_ = true;
+            shown = {"Volume", st.group_volume};
+        }
         if (st.has_controller && st.group_volume != last_group_) {
-            if (last_group_ >= 0 && may_show && wanted == Kind::Group) shown = {"Group volume", st.group_volume};
+            if (last_group_ >= 0 && may_show && wanted == Kind::Group)
+                shown = {same_ ? "Volume" : "Group volume", st.group_volume};
             last_group_ = st.group_volume;
         }
         if (st.volume != last_player_) {
-            if (last_player_ >= 0 && may_show && wanted == Kind::Player) shown = {"Player volume", st.volume};
+            if (last_player_ >= 0 && may_show && wanted == Kind::Player)
+                shown = {same_ ? "Volume" : "Player volume", st.volume};
             last_player_ = st.volume;
         }
         return shown;
@@ -239,23 +247,26 @@ private:
     Kind focus_ = Kind::Group;
     uint64_t focus_until_ms_ = 0;
     uint64_t settled_ms_ = 0;
+    uint64_t equal_since_ms_ = 0;  // 0: they differ
     std::string group_;
     int last_group_ = -1, last_player_ = -1;
+    bool same_ = true;  // group and player volume are equal, or there is no group volume
 };
 
 /// The waiting screen stays up at least 3 s once shown (start, reconnect), and confirms a new
-/// connection for 1.5 s, so it's readable instead of a flash before Now Playing.
+/// connection for 1.5 s, so it's readable instead of a flash before Now Playing. Music that's
+/// already playing skips the confirmation: its cover should appear as it's heard.
 class ConnectionScreenPolicy {
 public:
-    bool hold(bool connected, uint64_t now) {
+    bool hold(bool connected, bool playing, uint64_t now) {
         if (!connected) {
             if (!waiting_since_ms_) waiting_since_ms_ = now;
             connected_since_ms_ = 0;
         } else if (waiting_since_ms_ && !connected_since_ms_) {
             connected_since_ms_ = now;
         }
-        const bool held =
-            waiting_since_ms_ && (!connected || now < waiting_since_ms_ + 3000 || now < connected_since_ms_ + 1500);
+        const bool held = waiting_since_ms_ && (!connected || now < waiting_since_ms_ + 3000 ||
+                                                (!playing && now < connected_since_ms_ + 1500));
         if (connected && !held) waiting_since_ms_ = connected_since_ms_ = 0;
         return held;
     }
@@ -297,7 +308,7 @@ private:
     // A touch screen or mouse is there: at start, a touch device or a desktop (which has a cursor);
     // later, any real pointer event (a mouse plugged into the handheld, say).
 #ifdef MUOS_DEVICE
-    bool pointer_ = SDL_GetNumTouchDevices() > 0;
+    bool pointer_ = touch_devices() > 0;
 #else
     bool pointer_ = true;
 #endif
@@ -305,7 +316,7 @@ private:
 
 std::pair<int, int> App::output_size() const {
     int w = 0, h = 0;
-    SDL_GetRendererOutputSize(renderer_, &w, &h);
+    SDL_GetRenderOutputSize(renderer_, &w, &h);
     return {w, h};
 }
 
@@ -320,7 +331,7 @@ void App::dispatch(Action a) {
         if (ui_->menu_action(a, *service_, st)) running_ = false;
     } else if (a == Action::ToggleFullscreen) {
         const bool fs = SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN;
-        SDL_SetWindowFullscreen(window_, fs ? 0 : kFullscreen);
+        SDL_SetWindowFullscreen(window_, !fs);
     } else if (opt_.demo) {
         if (const auto shown = demo_.handle(a)) ui_->show_volume(shown->first, shown->second);
     } else if (a == Action::PlayPause && st.pairing_window_prompt) {
@@ -328,7 +339,7 @@ void App::dispatch(Action a) {
     } else {
         // Remember which volume the user is changing, so the overlay doesn't flip to the other
         // one when the server rebalances group and member volumes in response.
-        const uint64_t now = SDL_GetTicks64();
+        const uint64_t now = SDL_GetTicks();
         SendspinService& s = *service_;
         switch (a) {
             case Action::PlayPause: s.play_pause(); break;
@@ -358,37 +369,41 @@ void App::dispatch(Action a) {
 void App::handle_event(const SDL_Event& e) {
     // The name editor takes a physical keyboard's typing; gamepad buttons and arrows go on below.
     if (ui_->text_entry()) {
-        if (e.type == SDL_TEXTINPUT) {
+        if (e.type == SDL_EVENT_TEXT_INPUT) {
             ui_->type_text(e.text.text);
             return;
         }
-        if (e.type == SDL_KEYDOWN && ui_->text_key(e.key.keysym.sym)) return;
+        if (e.type == SDL_EVENT_KEY_DOWN && ui_->text_key(e.key.key)) return;
     }
     // Pointer input (mouse, touch screen) goes to LVGL, in output pixels. Touches also arrive as
     // synthesized mouse events; those are skipped in favour of the finger events.
     const auto [ow, oh] = output_size();
+    const auto mouse = [&, ow = ow, oh = oh](float x, float y, bool pressed) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(window_, &ww, &wh);
+        const auto scale = [](float v, int out, int window) {
+            return static_cast<int>(window ? v * static_cast<float>(out) / static_cast<float>(window) : v);
+        };
+        backend_->pointer(scale(x, ow, ww), scale(y, oh, wh), pressed);
+        pointer_ = true;
+    };
     switch (e.type) {
-        case SDL_MOUSEBUTTONDOWN:
-        case SDL_MOUSEBUTTONUP:
-        case SDL_MOUSEMOTION: {
-            if (e.button.which == SDL_TOUCH_MOUSEID ||
-                (e.type == SDL_MOUSEMOTION && !(e.motion.state & SDL_BUTTON_LMASK)))
-                break;
-            int ww = 0, wh = 0;
-            SDL_GetWindowSize(window_, &ww, &wh);
-            const int x = e.type == SDL_MOUSEMOTION ? e.motion.x : e.button.x;
-            const int y = e.type == SDL_MOUSEMOTION ? e.motion.y : e.button.y;
-            const bool pressed = e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONDOWN;
-            if (e.type != SDL_MOUSEMOTION && e.button.button != SDL_BUTTON_LEFT) break;
-            backend_->pointer(ww ? x * ow / ww : x, wh ? y * oh / wh : y, pressed);
-            pointer_ = true;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.which != SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT)
+                mouse(e.button.x, e.button.y, e.button.down);
             break;
-        }
-        case SDL_FINGERDOWN:
-        case SDL_FINGERUP:
-        case SDL_FINGERMOTION:
+        case SDL_EVENT_MOUSE_MOTION:
+            if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.state & SDL_BUTTON_LMASK))
+                mouse(e.motion.x, e.motion.y, true);
+            break;
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+        case SDL_EVENT_FINGER_MOTION:
             backend_->pointer(static_cast<int>(e.tfinger.x * static_cast<float>(ow)),
-                              static_cast<int>(e.tfinger.y * static_cast<float>(oh)), e.type != SDL_FINGERUP);
+                              static_cast<int>(e.tfinger.y * static_cast<float>(oh)),
+                              e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION);
             pointer_ = true;
             break;
         default:
@@ -406,7 +421,7 @@ int App::run(ui::Extras extras) {
         return 2;
     }
     input_.open_all();
-    logx::info("input: {} touch device(s){}", SDL_GetNumTouchDevices(), pointer_ ? ", pointer available" : "");
+    logx::info("input: {} touch device(s){}", touch_devices(), pointer_ ? ", pointer available" : "");
 
     // Ask the server for artwork at the size we draw it.
     opt_.service.artwork_px = std::max(64, ui::compute_layout(ow, oh).artwork.w);
@@ -423,7 +438,7 @@ int App::run(ui::Extras extras) {
 
     int frame = 0;
     while (running_) {
-        const uint64_t frame_start = SDL_GetTicks64();
+        const uint64_t frame_start = SDL_GetTicks();
         for (SDL_Event e; SDL_PollEvent(&e);) handle_event(e);
         for (const Action a : ui_->take_actions()) dispatch(a);  // taps from the previous pass
         if (auto name = ui_->take_name(); name && !opt_.demo) service_->set_name(*name);
@@ -432,7 +447,7 @@ int App::run(ui::Extras extras) {
             service_->change_latency(10 * steps);
 
         // The service runs every pass, drawn or not: it delivers the SDK's callbacks.
-        const uint64_t now = SDL_GetTicks64();
+        const uint64_t now = SDL_GetTicks();
         if (opt_.demo) {
             demo_.tick(now);
         } else {
@@ -450,8 +465,13 @@ int App::run(ui::Extras extras) {
         // An unpaired server can't play here (unless unpaired access is on): until it pairs, the
         // connection screen stays, saying so, rather than an empty Now Playing.
         const bool usable = st.connected && (st.paired || st.unpaired_access);
-        extras.hold_waiting = !opt_.demo && connection_screen_.hold(usable, now);
+        extras.hold_waiting = !opt_.demo && connection_screen_.hold(usable, st.playing && !st.stream.empty(), now);
         ui_->update(st, extras);
+        // SDL sends typed text only while asked to.
+        if (const bool typing = ui_->text_entry(); typing != SDL_TextInputActive(window_)) {
+            if (typing) SDL_StartTextInput(window_);
+            else SDL_StopTextInput(window_);
+        }
 
         const auto [w, h] = output_size();
         if (w != backend_->width() || h != backend_->height()) backend_->resize(w, h);
@@ -462,20 +482,19 @@ int App::run(ui::Extras extras) {
         }
         backend_->draw();
         if (g_screenshot.exchange(false)) {
-            save_screenshot(
-                renderer_, w, h,
-                opt_.screenshot.empty() ? opt_.service.state_file.parent_path() / "screenshot.bmp" : opt_.screenshot);
+            save_screenshot(renderer_, opt_.screenshot.empty()
+                                           ? opt_.service.state_file.parent_path() / "screenshot.bmp"
+                                           : opt_.screenshot);
         }
         if (last_frame) {
-            if (!opt_.screenshot.empty()) save_screenshot(renderer_, w, h, opt_.screenshot);
+            if (!opt_.screenshot.empty()) save_screenshot(renderer_, opt_.screenshot);
             running_ = false;
         }
         ++frame;
         SDL_RenderPresent(renderer_);
         // vsync normally paces us; cap at ~100 fps when it doesn't (minimized window, software
         // renderer), so the service and LVGL don't spin a core.
-        if (const uint64_t spent = SDL_GetTicks64() - frame_start; spent < 10)
-            SDL_Delay(static_cast<Uint32>(10 - spent));
+        if (const uint64_t spent = SDL_GetTicks() - frame_start; spent < 10) SDL_Delay(static_cast<Uint32>(10 - spent));
     }
     logx::info("quitting");  // a log ending without this line means the app didn't exit normally
     service_->stop();
@@ -487,70 +506,66 @@ int App::run(ui::Extras extras) {
 }  // namespace
 
 int run(Options opt) {
-    // Before SDL starts its ALSA device polling, and before the log thread starts: setenv must not
-    // race its localtime_r reading TZ.
-    alsa::use_lean_config();
     logx::capture_output(opt.log_file);
     install_signal_handlers();
 
-    SDL_LogSetPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO);
-    SDL_LogSetPriority(SDL_LOG_CATEGORY_AUDIO, SDL_LOG_PRIORITY_INFO);
+    SDL_SetLogPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO);
+    SDL_SetLogPriority(SDL_LOG_CATEGORY_AUDIO, SDL_LOG_PRIORITY_INFO);
     // --log-level debug or verbose also turns on our INPUT/RENDER debug lines.
     const SDL_LogPriority ours =
         opt.log_level >= sendspin::LogLevel::DEBUG ? SDL_LOG_PRIORITY_DEBUG : SDL_LOG_PRIORITY_INFO;
-    for (const int category : {SDL_LOG_CATEGORY_INPUT, SDL_LOG_CATEGORY_RENDER}) SDL_LogSetPriority(category, ours);
+    for (const int category : {SDL_LOG_CATEGORY_INPUT, SDL_LOG_CATEGORY_RENDER}) SDL_SetLogPriority(category, ours);
     sendspin::SendspinClient::set_log_level(opt.log_level);
 
     if (opt.no_focus) {  // must precede SDL_Init: macOS activates the whole app at video init
         SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
-        SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
-        SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", "0");  // SDL3 (sdl2-compat on macOS)
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     }
+#ifdef MUOS_DEVICE
+    // Straight to PipeWire, which muOS routes all audio through. SDL's ALSA backend is only the
+    // fallback: it adds a layer (ALSA's PipeWire plugin) and polls the sound devices every 5 s.
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "pipewire,alsa");
+#endif
     const SdlSession sdl;
     if (!sdl.ok) {
         std::println(stderr, "SDL_Init: {}", SDL_GetError());
         return 1;
     }
-    alsa::verify_lean_config();
-    SDL_version linked;
-    SDL_GetVersion(&linked);
+    const int linked = SDL_GetVersion();
     const char* const audio_driver = SDL_GetCurrentAudioDriver();
     ui::Extras extras;
     extras.audio_driver = audio_driver ? audio_driver : "none";
-    logx::info("muos-sendspin {}, SDL {}.{}.{}, video: {}, audio: {}", MUOS_SENDSPIN_VERSION, linked.major,
-               linked.minor, linked.patch, SDL_GetCurrentVideoDriver(), extras.audio_driver);
+    logx::info("muos-sendspin {}, SDL {}.{}.{}, video: {}, audio: {}", MUOS_SENDSPIN_VERSION,
+               SDL_VERSIONNUM_MAJOR(linked), SDL_VERSIONNUM_MINOR(linked), SDL_VERSIONNUM_MICRO(linked),
+               SDL_GetCurrentVideoDriver(), extras.audio_driver);
 
-    Uint32 wflags = opt.hidpi ? SDL_WINDOW_ALLOW_HIGHDPI : 0;
+    SDL_WindowFlags wflags = opt.hidpi ? SDL_WINDOW_HIGH_PIXEL_DENSITY : 0;
     int ww = opt.width, wh = opt.height;
-    if (opt.fullscreen) {
-        if (SDL_DisplayMode mode; SDL_GetDesktopDisplayMode(0, &mode) == 0) {
-            ww = mode.w;
-            wh = mode.h;
+    if (opt.fullscreen) {  // at the desktop's own mode
+        if (const SDL_DisplayMode* const mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+            ww = mode->w;
+            wh = mode->h;
         }
-        wflags |= kFullscreen;
+        wflags |= SDL_WINDOW_FULLSCREEN;
     } else {
         wflags |= SDL_WINDOW_RESIZABLE;
     }
-    const WindowPtr window(
-        SDL_CreateWindow("Sendspin", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags));
+    const WindowPtr window(SDL_CreateWindow("Sendspin", ww, wh, wflags));
     if (!window) {
         std::println(stderr, "SDL_CreateWindow: {}", SDL_GetError());
         return 1;
     }
 
-    RendererPtr renderer(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC));
-    if (!renderer) {
-        logx::info("accelerated renderer unavailable ({}); falling back to software", SDL_GetError());
-        renderer.reset(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_SOFTWARE));
-    }
+    // SDL tries the accelerated renderers first, software last.
+    const RendererPtr renderer(SDL_CreateRenderer(window.get(), nullptr));
     if (!renderer) {
         std::println(stderr, "SDL_CreateRenderer: {}", SDL_GetError());
         return 1;
     }
-    SDL_RendererInfo rinfo{};
-    SDL_GetRendererInfo(renderer.get(), &rinfo);
-    logx::info("renderer: {}{}", rinfo.name, (rinfo.flags & SDL_RENDERER_PRESENTVSYNC) ? " (vsync)" : "");
-    extras.renderer_info = std::format("{} · {}", SDL_GetCurrentVideoDriver(), rinfo.name);
+    SDL_SetRenderVSync(renderer.get(), 1);  // where the driver can't, SDL paces by timer
+    const char* const renderer_name = SDL_GetRendererName(renderer.get());
+    logx::info("renderer: {}", renderer_name);
+    extras.renderer_info = std::format("{} · {}", SDL_GetCurrentVideoDriver(), renderer_name);
 
     // The app owns SDL textures and audio: it must go before the renderer, window and SDL_Quit.
     return App(std::move(opt), window.get(), renderer.get()).run(std::move(extras));

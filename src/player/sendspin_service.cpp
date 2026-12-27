@@ -17,9 +17,10 @@
 #include <sendspin/persistence_keys.h>
 #include <sendspin/player_role.h>
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -48,11 +49,95 @@ int64_t suspended_ns() {
 #ifdef __linux__
     timespec boot{}, mono{};
     if (clock_gettime(CLOCK_BOOTTIME, &boot) != 0 || clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return -1;
-    return (static_cast<int64_t>(boot.tv_sec) - mono.tv_sec) * 1000000000LL + (boot.tv_nsec - mono.tv_nsec);
+    // Before the first suspend they're equal, and MONOTONIC is read a little later: not below 0.
+    return std::max<int64_t>(
+        0, (static_cast<int64_t>(boot.tv_sec) - mono.tv_sec) * 1000000000LL + (boot.tv_nsec - mono.tv_nsec));
 #else
     return -1;
 #endif
 }
+
+int64_t clock_us(clockid_t id) {
+    timespec t{};
+    clock_gettime(id, &t);
+    return (int64_t{t.tv_sec} * 1000000) + (t.tv_nsec / 1000);
+}
+
+/// Has muOS's time sync make the rest of its correction at once. muOS runs the same command when the
+/// network comes back, but often before there is anything to correct.
+void step_clock() {
+#ifdef MUOS_DEVICE
+    const std::array<const char*, 3> args{"/usr/bin/chronyc", "makestep", nullptr};
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    // SDL takes the array as is and doesn't change it.
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER,
+                           static_cast<void*>(const_cast<const char**>(args.data())));
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);  // no output, nothing to reap
+    SDL_Process* const process = SDL_CreateProcessWithProperties(props);
+    if (process) logx::info("sendspin: clock correction under way: chronyc makestep");
+    else logx::warn("sendspin: chronyc makestep: {}", SDL_GetError());
+    SDL_DestroyProcess(process);
+    SDL_DestroyProperties(props);
+#endif
+}
+
+/// Holds off connecting after a suspend until time sync has corrected the clock. muOS starts that
+/// once the network is back. It speeds up or slows down the steady clock until the error is gone
+/// (measured: 0.5 s in 12 s, but also 0.9 s in 3 minutes), which can leave a playing PipeWire stuck at
+/// the wrong speed (SdlAudioSink::take_rate_fault()). So it's cut short, and never waited for long.
+class ClockSettle {
+public:
+    void resumed() {
+        holding_ = true;
+        network_ms_ = 0;
+    }
+    [[nodiscard]] bool holding() const { return holding_; }
+
+    /// Every pass while holding. True once: the clock has settled, nothing came to correct it, or
+    /// it's taking too long.
+    bool done(bool network, uint64_t now) {
+        if (!network) {
+            network_ms_ = 0;
+            return false;
+        }
+        // How far time sync has moved the steady clock (gradually) and the wall clock (at once).
+        const int64_t steady = clock_us(CLOCK_MONOTONIC);
+        const int64_t slewed = steady - clock_us(CLOCK_MONOTONIC_RAW);
+        const int64_t stepped = clock_us(CLOCK_REALTIME) - steady;
+        if (!network_ms_) {
+            network_ms_ = checked_ms_ = now;
+            changed_ms_ = stepped_ms_ = 0;
+            first_slewed_ = slewed_ = slewed;
+            first_stepped_ = stepped_ = stepped;
+            return false;
+        }
+        if (now - checked_ms_ < 250) return false;
+        // Over 0.1% (its normal fine tuning is below 0.01%), or a jump.
+        const bool slewing = std::abs(slewed - slewed_) > static_cast<int64_t>(now - checked_ms_);
+        if (slewing || std::abs(stepped - stepped_) > 5000) changed_ms_ = now;
+        if (slewing && (!stepped_ms_ || now - stepped_ms_ >= 2000)) {
+            stepped_ms_ = now;
+            step_clock();
+        }
+        checked_ms_ = now;
+        slewed_ = slewed;
+        stepped_ = stepped;
+        const uint64_t waited = now - network_ms_;
+        const bool settled = changed_ms_ ? now - changed_ms_ >= 1000 : waited >= 8000;
+        if (!settled && waited < 15000) return false;
+        logx::info("sendspin: clock {} {:.1f} s after the network came back (steady {:+.1f} ms, wall {:+.1f} ms)",
+                   settled ? "settled" : "not settled", static_cast<double>(waited) / 1000.0,
+                   static_cast<double>(slewed - first_slewed_) / 1000.0,
+                   static_cast<double>(stepped - first_stepped_) / 1000.0);
+        holding_ = false;
+        return true;
+    }
+
+private:
+    bool holding_ = false;
+    uint64_t network_ms_ = 0, checked_ms_ = 0, changed_ms_ = 0, stepped_ms_ = 0;
+    int64_t slewed_ = 0, stepped_ = 0, first_slewed_ = 0, first_stepped_ = 0;
+};
 
 std::string read_line(const std::filesystem::path& path) {
     std::string s;
@@ -113,12 +198,12 @@ struct SendspinService::Impl : PlayerRoleListener,
         Uint64 until_ms = 0;
         void set(int v) {
             target = v;
-            until_ms = SDL_GetTicks64() + 1000;
+            until_ms = SDL_GetTicks() + 1000;
         }
         /// Value to display for a server report: the pending target while it is in flight.
         uint8_t filter(uint8_t reported) {
             if (target < 0) return reported;
-            if (reported == target || SDL_GetTicks64() > until_ms) {
+            if (reported == target || SDL_GetTicks() > until_ms) {
                 target = -1;
                 return reported;
             }
@@ -126,7 +211,7 @@ struct SendspinService::Impl : PlayerRoleListener,
         }
         /// True once, when the target has been held for its second without the server confirming it.
         bool expired() {
-            if (target < 0 || SDL_GetTicks64() <= until_ms) return false;
+            if (target < 0 || SDL_GetTicks() <= until_ms) return false;
             target = -1;
             return true;
         }
@@ -134,6 +219,7 @@ struct SendspinService::Impl : PlayerRoleListener,
     Pending pending_group_volume, pending_player_volume;
 
     int64_t last_suspended_ns = -1;
+    ClockSettle clock_settle;
     Uint64 last_sync_ms = 0;
     double sync_interval_s = 0;
     uint32_t last_ip = 0;
@@ -179,7 +265,7 @@ struct SendspinService::Impl : PlayerRoleListener,
         settings.muted = st.muted;
         settings.extra_latency_ms = static_cast<int>(sink.extra_latency_us() / 1000);
         settings_dirty = true;
-        settings_changed_ms = SDL_GetTicks64();
+        settings_changed_ms = SDL_GetTicks();
     }
 
     std::mutex art_mutex;  // decode thread -> main loop hand-off
@@ -323,7 +409,7 @@ struct SendspinService::Impl : PlayerRoleListener,
     // --- SendspinClientListener ---
     void on_time_sync_updated(float error) override {
         // Average interval between bursts (EMA), so the graph can say how fast it fills.
-        const Uint64 now = SDL_GetTicks64();
+        const Uint64 now = SDL_GetTicks();
         if (last_sync_ms) {
             const double dt = static_cast<double>(now - last_sync_ms) / 1000.0;
             sync_interval_s = sync_interval_s > 0 ? sync_interval_s * 0.7 + dt * 0.3 : dt;
@@ -434,7 +520,7 @@ bool SendspinService::start() {
     d.st.unpaired_access = d.opt.unpaired_access;
 
     PlayerRoleConfig pc;
-    // 16-bit only: SDL2 has no packed 24-bit format, and the handheld DAC gains nothing from it.
+    // 16-bit only: SDL has no packed 24-bit format, and the handheld DAC gains nothing from it.
     std::vector<AudioSupportedFormatObject> flac = {{SendspinCodecFormat::FLAC, 2, 48000, 16},
                                                     {SendspinCodecFormat::FLAC, 2, 44100, 16}};
     std::vector<AudioSupportedFormatObject> opus;
@@ -527,20 +613,20 @@ void SendspinService::loop() {
     if (!d.client || !d.st.started) return;
 
     // The one place that watches our address (the UI shows st.address; the mDNS responder follows
-    // reannounce()). Losing it (muOS "sleep" on the RG35XX H stops Wi-Fi without suspending the
-    // kernel; or Wi-Fi drops) leaves a dead connection the SDK would only notice through timeouts,
+    // reannounce()). Losing it (Wi-Fi drops, or muOS sleeps without suspending the kernel, as
+    // it does while charging) leaves a dead connection the SDK would only notice through timeouts,
     // while the UI keeps estimating progress: drop it at once (RESTART: the server may reconnect).
     // A new address is announced at once, so the server finds us without waiting.
-    if (SDL_GetTicks64() >= d.next_ip_check_ms) {
-        d.next_ip_check_ms = SDL_GetTicks64() + 1000;
+    if (SDL_GetTicks() >= d.next_ip_check_ms) {
+        d.next_ip_check_ms = SDL_GetTicks() + 1000;
         const uint32_t ip = local_ipv4();
         if (d.ip_checked && ip != d.last_ip) {
             if (!ip) {
                 logx::info("sendspin: network lost: dropping the connection");
                 d.client->disconnect(SendspinGoodbyeReason::RESTART);
             } else {
-                logx::info("sendspin: address {}: re-announcing", ipv4_text(ip));
-                if (d.advertiser) d.advertiser->reannounce();
+                logx::info("sendspin: address {}", ipv4_text(ip));
+                if (d.advertiser && !d.clock_settle.holding()) d.advertiser->reannounce();
             }
         }
         d.st.address = ipv4_text(ip);
@@ -548,26 +634,44 @@ void SendspinService::loop() {
         d.ip_checked = true;
     }
 
-    // Where the kernel really suspends, the same applies after resume: BOOTTIME jumps ahead of
-    // MONOTONIC by the time spent suspended.
+    // Where the kernel really suspends (muOS's default on battery), the same applies after resume:
+    // BOOTTIME jumps ahead of MONOTONIC by the time spent suspended. The server finds us again once
+    // the clock has settled; the audio device stays closed until then.
     if (const int64_t s = suspended_ns(); s >= 0) {
         if (d.last_suspended_ns >= 0 && s - d.last_suspended_ns > 1000000000LL) {
             logx::info("sendspin: resumed after {:.1f} s suspended: dropping the stale connection",
                        static_cast<double>(s - d.last_suspended_ns) / 1e9);
             d.client->disconnect(SendspinGoodbyeReason::RESTART);
-            if (d.advertiser) d.advertiser->reannounce();
+            d.sink.close();
+            d.clock_settle.resumed();
         }
         d.last_suspended_ns = s;
+    }
+    if (d.clock_settle.holding()) {
+        if (d.clock_settle.done(d.last_ip != 0, SDL_GetTicks())) {
+            if (d.advertiser) d.advertiser->reannounce();
+        } else if (d.client->is_connected()) {
+            d.client->disconnect(SendspinGoodbyeReason::RESTART);  // the server came by itself: too early
+        }
+    }
+
+    // Only reopening the device cures this one. Reconnecting does that at a stream boundary, where
+    // no buffered frame is lost from the SDK's count.
+    if (d.sink.take_rate_fault()) {
+        logx::warn("sendspin: the audio output runs at the wrong speed: reopening it");
+        d.client->disconnect(SendspinGoodbyeReason::RESTART);
+        d.sink.close();
+        if (d.advertiser) d.advertiser->reannounce();
     }
 
     d.client->loop();
     // Debounced: holding volume-up shouldn't write the SD card ten times a second.
-    if (d.settings_dirty && SDL_GetTicks64() - d.settings_changed_ms > 1000) {
+    if (d.settings_dirty && SDL_GetTicks() - d.settings_changed_ms > 1000) {
         d.settings.save(d.opt.settings_file);
         d.settings_dirty = false;
     }
 
-    d.st.connected = d.client->is_connected();
+    d.st.connected = d.client->is_connected() && !d.clock_settle.holding();  // too early: about to be dropped
     if (auto info = d.client->get_server_information()) {
         d.st.server_name = std::move(info->name);
         d.st.server_id = std::move(info->server_id);

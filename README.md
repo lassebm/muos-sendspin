@@ -4,8 +4,9 @@ A [Sendspin](https://www.sendspin-audio.com) player for [muOS](https://muos.dev)
 music from [Music Assistant](https://www.music-assistant.io) or any other Sendspin server, in sync
 with your other speakers, and shows what's playing with artwork and playback controls.
 
-Built for and tested on the Anbernic RG35XX H with muOS 2606.0. The layout adapts to the screen
-(landscape, square and portrait), so other muOS devices should work too.
+Built for the Anbernic RG35XX H with muOS 2612 (Supernova). It needs the Full Release: Low Fat
+Mustard has no Wi-Fi and can't run apps like this one. The layout adapts to the screen (landscape,
+square and portrait), so other 64-bit ARM muOS devices should work too.
 
 <img src="docs/now-playing.png" width="480" alt="Now Playing on a 640×480 handheld: cover art, title, artist, album, shuffle, play/pause, repeat, progress and button hints"><br>
 *Now Playing on a 640×480 handheld*
@@ -66,8 +67,8 @@ The app builds and runs on macOS and Linux desktops, which is how it's developed
 device package is built in Docker, natively on arm64 hosts (Apple Silicon, arm64 Linux) and
 emulated elsewhere.
 
-- macOS: Xcode Command Line Tools and `brew install cmake sdl2`.
-- Linux (GCC 14 or newer): `apt install build-essential cmake git libsdl2-dev` on Debian 13 or
+- macOS: Xcode Command Line Tools and `brew install cmake sdl3`.
+- Linux (GCC 14 or newer): `apt install build-essential cmake git libsdl3-dev` on Debian 13 or
   Ubuntu 26.04.
 - `make lint` also needs clang-format, clang-tidy and shellcheck: `brew install llvm shellcheck` on
   macOS; on Linux `pipx install clang-format clang-tidy` and `apt install shellcheck`. Another clang
@@ -88,7 +89,7 @@ make device-deploy   # build the package and install it on a device over SSH (DE
 
 MIT, see [LICENSE](LICENSE). The app builds on [sendspin-cpp](https://github.com/Sendspin/sendspin-cpp)
 (the official Sendspin SDK) and its dependencies, [LVGL](https://lvgl.io),
-[SDL2](https://libsdl.org) (the device's own copy, not bundled), [stb_image](https://github.com/nothings/stb),
+[SDL3](https://libsdl.org) (the device's own copy, not bundled), [stb_image](https://github.com/nothings/stb),
 the [Noto Sans](https://fonts.google.com/noto/specimen/Noto+Sans) font and [Font Awesome](https://fontawesome.com)
 symbols. Their licenses ship in the package as `THIRD_PARTY_LICENSES.txt` and `assets/fonts/OFL.txt`.
 

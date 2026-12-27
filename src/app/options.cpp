@@ -28,7 +28,7 @@ Sendspin:
   --audio-queued N     device buffers SDL queues ahead, for the latency estimate
                        (default 2 on macOS, 1 elsewhere)
   --audio-os-latency MS  output latency below SDL (default: CoreAudio's report on
-                       macOS, 62 ms measured on muOS, 0 on Linux desktops)
+                       macOS, 25 ms measured on muOS, 0 on Linux desktops)
   --log-level LEVEL    none|error|warn|info|debug|verbose (default info)
   --log-file FILE      log to FILE instead of stderr; keeps the previous two runs,
                        numbered before the extension (Sendspin.log: Sendspin.1.log,

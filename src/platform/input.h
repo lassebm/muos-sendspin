@@ -1,6 +1,6 @@
 #pragma once
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <unordered_map>
 
@@ -28,8 +28,8 @@ enum class Action {
 
 [[nodiscard]] const char* action_name(Action a);
 
-/// Maps SDL events to actions. Uses the GameController API so muOS's
-/// SDL_GAMECONTROLLERCONFIG (the user's A/B layout and remaps) is respected.
+/// Maps SDL events to actions. Uses the Gamepad API so muOS's SDL_GAMECONTROLLERCONFIG (the user's
+/// A/B layout and remaps) is respected.
 class Input {
 public:
     Input() = default;
@@ -46,9 +46,9 @@ public:
     [[nodiscard]] bool has_controller() const { return !controllers_.empty(); }
 
 private:
-    void open(int device_index);
+    void open(SDL_JoystickID id);
     void close(SDL_JoystickID id);
 
-    std::unordered_map<SDL_JoystickID, SDL_GameController*> controllers_;
+    std::unordered_map<SDL_JoystickID, SDL_Gamepad*> controllers_;
     bool trigger_left_ = false, trigger_right_ = false;  // L2/R2 are axes: edge-detect presses
 };
